@@ -37,6 +37,10 @@ SERIES = json.loads((ROOT / "series.json").read_text())
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 IG_USER_ID = os.getenv("IG_USER_ID", "")
 IG_TOKEN = os.getenv("IG_ACCESS_TOKEN", "")
+# Unified-login tokens (what the Meta app dashboard generates) are Facebook-host
+# tokens: they must call graph.facebook.com, NOT graph.instagram.com.
+# Set IG_GRAPH_HOST=graph.instagram.com only for Instagram-Login tokens.
+IG_HOST = os.getenv("IG_GRAPH_HOST", "graph.facebook.com")
 IMAGE_ENGINE = os.getenv("IMAGE_ENGINE", "auto").lower()
 FAL_KEY = os.getenv("FAL_KEY", "")
 FAL_VIDEO_MODEL = os.getenv("FAL_VIDEO_MODEL", "")  # e.g. fal-ai/kling-video/.../image-to-video
@@ -321,13 +325,13 @@ def upload_public(path):
 
 
 def publish(video, caption):
-    base = f"https://graph.instagram.com/v21.0/{IG_USER_ID}"
+    base = f"https://{IG_HOST}/v21.0/{IG_USER_ID}"
     r = requests.post(f"{base}/media", data={
         "media_type": "REELS", "video_url": upload_public(video),
         "caption": caption, "access_token": IG_TOKEN}, timeout=120)
     r.raise_for_status(); cid = r.json()["id"]
     for _ in range(60):
-        s = requests.get(f"https://graph.instagram.com/v21.0/{cid}",
+        s = requests.get(f"https://{IG_HOST}/v21.0/{cid}",
                          params={"fields": "status_code", "access_token": IG_TOKEN}, timeout=60).json()
         log("processing:", s.get("status_code"))
         if s.get("status_code") == "FINISHED": break
