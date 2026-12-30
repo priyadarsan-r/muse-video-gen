@@ -36,6 +36,8 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IMAGE_ENGINE: auto
+          FAL_KEY: ${{ secrets.FAL_KEY }}
+          FAL_VIDEO_MODEL: ${{ secrets.FAL_VIDEO_MODEL }}
           POST_TO_INSTAGRAM: ${{ github.event_name == 'schedule' || inputs.post_to_instagram }}
           EPISODE_NUMBER: ${{ inputs.episode_number }}
         run: python main.py
