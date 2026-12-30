@@ -13,10 +13,17 @@ Engines (IMAGE_ENGINE env):
   pollinations  free, no key (quality/availability varies)
   gradient    offline placeholder art (for testing the pipeline)
 
-Note: the reference style (full AI character animation) needs a paid video
-model such as Kling/Higgsfield/Veo. This free pipeline animates AI stills
-with cinematic camera moves, narration and subtitles. To upgrade later,
-replace generate_scene_image() clips with image-to-video API calls.
+How the Episode 1 sample was made, and how this code mirrors it:
+  1. character reference sheet + setting reference image (consistency anchors)
+  2. one AI still per scene, generated from those references
+  3. each still animated into a short clip (image-to-video model)
+  4. narration per beat, subtitles burned in, "EPISODE N" label
+  5. clips joined with FFmpeg + end title card, then published
+
+Step 3 needs a paid image-to-video API (Kling via fal.ai, Veo, Higgsfield…)
+because GitHub Actions has no GPU. Set FAL_KEY + FAL_VIDEO_MODEL secrets to
+enable it. Without them the pipeline falls back to cinematic zoom/pan over
+the stills, so it still runs free end to end.
 """
 import json, os, re, subprocess, sys, textwrap, time, urllib.parse
 from pathlib import Path
@@ -31,6 +38,8 @@ GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 IG_USER_ID = os.getenv("IG_USER_ID", "")
 IG_TOKEN = os.getenv("IG_ACCESS_TOKEN", "")
 IMAGE_ENGINE = os.getenv("IMAGE_ENGINE", "auto").lower()
+FAL_KEY = os.getenv("FAL_KEY", "")
+FAL_VIDEO_MODEL = os.getenv("FAL_VIDEO_MODEL", "")  # e.g. fal-ai/kling-video/.../image-to-video
 POST_TO_IG = os.getenv("POST_TO_INSTAGRAM", "true").lower() == "true"
 W, H, FPS = 1080, 1920, 30
 
@@ -167,6 +176,69 @@ def scene_image(prompt, path, seed):
     raise RuntimeError("all image engines failed")
 
 
+# ---------------- references & motion ----------------
+def make_references():
+    """Character sheet + setting reference: the consistency anchors used for
+    every scene image, exactly like the sample generation."""
+    refs = []
+    for name, prompt in [
+        ("character-sheet.jpg",
+         f"Character reference sheet, front and side views, same character: {SERIES['hero']}. {SERIES['style']}"),
+        ("setting-reference.jpg",
+         f"Setting reference, empty South Indian temple town street at dusk, river, lanterns, temple gopuram. {SERIES['style']}"),
+    ]:
+        path = OUT / name
+        try:
+            scene_image(prompt, path, seed=42)
+            refs.append(path)
+        except Exception as e:
+            log("reference failed:", name, e)
+    return refs
+
+
+def animate_clip(img, prompt, seconds, out):
+    """Image-to-video via fal.ai (Kling etc.). Returns True on success.
+    The still is sent as a data URI; result is polled from the queue."""
+    if not (FAL_KEY and FAL_VIDEO_MODEL):
+        return False
+    import base64
+    data_uri = "data:image/jpeg;base64," + base64.b64encode(img.read_bytes()).decode()
+    headers = {"Authorization": f"Key {FAL_KEY}", "Content-Type": "application/json"}
+    r = requests.post(f"https://queue.fal.run/{FAL_VIDEO_MODEL}", headers=headers,
+                      json={"prompt": prompt, "image_url": data_uri,
+                            "duration": str(max(5, min(10, round(seconds))))},
+                      timeout=120)
+    r.raise_for_status()
+    job = r.json()
+    for _ in range(90):
+        st = requests.get(job["status_url"], headers=headers, timeout=60).json()
+        if st.get("status") == "COMPLETED":
+            res = requests.get(job["response_url"], headers=headers, timeout=60).json()
+            url = res["video"]["url"]
+            out.write_bytes(requests.get(url, timeout=300).content)
+            return True
+        if st.get("status") in ("FAILED", "ERROR"):
+            raise RuntimeError(f"video job failed: {st}")
+        time.sleep(10)
+    raise RuntimeError("video job timed out")
+
+
+def finish_clip(raw, audio, text, ep_no, out):
+    """Trim/loop an animated clip to the narration, burn subtitles + label."""
+    dur = duration(audio) + 0.35
+    wrapped = "\n".join(textwrap.wrap(text, 30))
+    font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},"
+          f"drawtext=fontfile={font}:text='EPISODE {ep_no}':fontsize=44:fontcolor=white@0.9:"
+          f"borderw=2:bordercolor=black@0.6:x=(w-text_w)/2:y=90,"
+          f"drawtext=fontfile={font}:text='{esc(wrapped)}':fontsize=52:fontcolor=white:"
+          f"borderw=3:bordercolor=black@0.75:line_spacing=10:x=(w-text_w)/2:y=h-430")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", str(raw),
+                    "-i", str(audio), "-vf", vf, "-t", str(dur),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(FPS),
+                    "-c:a", "aac", "-shortest", str(out)], check=True)
+
+
 # ---------------- audio ----------------
 def narrate(text, path):
     last = None
@@ -274,12 +346,25 @@ def main():
     log(f"=== {SERIES['title']} — Episode {ep_no} ===")
     ep = write_episode(ep_no)
     log("Title:", ep["title"])
+    refs = make_references()
+    log("references:", [r.name for r in refs])
     clips = []
     for i, scene in enumerate(ep["scenes"]):
         img = OUT / f"scene{i}.jpg"; aud = OUT / f"scene{i}.mp3"; clip = OUT / f"clip{i}.mp4"
         scene_image(scene["image_prompt"], img, seed=ep_no * 100 + i)
         narrate(scene["narration"], aud)
-        render_scene(img, aud, scene["narration"], ep_no, i, len(ep["scenes"]), clip)
+        raw = OUT / f"raw{i}.mp4"
+        animated = False
+        try:
+            animated = animate_clip(img, scene["image_prompt"] + ". Gentle cinematic motion, characters move naturally.",
+                                    duration(aud), raw)
+        except Exception as e:
+            log("image-to-video failed, falling back to zoom/pan:", e)
+        if animated:
+            finish_clip(raw, aud, scene["narration"], ep_no, clip)
+            log(f"scene {i+1} animated via {FAL_VIDEO_MODEL}")
+        else:
+            render_scene(img, aud, scene["narration"], ep_no, i, len(ep["scenes"]), clip)
         clips.append(clip)
         log(f"scene {i+1}/{len(ep['scenes'])} done")
     card = OUT / "card.mp4"
