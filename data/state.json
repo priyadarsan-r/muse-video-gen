@@ -1,1 +1,10 @@
-{"next_episode": 1, "published": []}
+{
+  "next_episode": 2,
+  "published": [
+    {
+      "episode": 1,
+      "title": "The Night The River Turned",
+      "media_id": null
+    }
+  ]
+}
